@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AquaSense ESP32 — Cloud Water Quality Dashboard</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+  <style>
+    body { background-color: #0b1120; color: #f8fafc; font-family: system-ui, -apple-system, sans-serif; }
+    .card { background: #131c31; border: 1px solid #1e293b; border-radius: 1rem; }
+  </style>
+</head>
+<body class="p-4 md:p-6 max-w-6xl mx-auto">
+
+  <!-- Header -->
+  <div class="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-6 pb-4 border-b border-slate-800">
+    <div>
+      <div class="flex items-center gap-2">
+        <span class="h-3 w-3 rounded-full bg-cyan-400 animate-pulse"></span>
+        <h1 class="text-xl md:text-2xl font-bold tracking-tight text-white">AquaSense ESP32 Telemetry</h1>
+      </div>
+      <p class="text-xs text-slate-400 mt-1">Channel: <span id="topicDisplay" class="text-cyan-400 font-mono">aquasense/siddhaarth_9821/telemetry</span></p>
+    </div>
+
+    <div class="flex flex-wrap items-center gap-2">
+      <span id="modeBadge" class="px-3 py-1.5 rounded-full text-xs font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/30">
+        Waiting for ESP32 (Simulation Active)
+      </span>
+      <button onclick="exportCSV()" class="px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700">
+        Export CSV
+      </button>
+    </div>
+  </div>
+
+  <!-- Main Metrics Grid -->
+  <div class="grid grid-cols-1 md:grid-cols-4 gap-4 mb-6">
+    <!-- NTU Card -->
+    <div class="card p-5 md:col-span-2 flex flex-col justify-between">
+      <div class="flex justify-between items-start">
+        <div>
+          <p class="text-xs uppercase tracking-wider text-slate-400 font-semibold">Water Turbidity</p>
+          <div class="flex items-baseline gap-2 mt-2">
+            <span id="ntuVal" class="text-5xl font-extrabold text-white">2.4</span>
+            <span class="text-lg font-medium text-cyan-400">NTU</span>
+          </div>
+        </div>
+        <span id="statusBadge" class="px-3 py-1 rounded-full text-xs font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+          CLEAR WATER
+        </span>
+      </div>
+
+      <!-- Visual Progress Bar -->
+      <div class="mt-5">
+        <div class="flex justify-between text-xs text-slate-400 mb-1">
+          <span>0 NTU (Pure)</span>
+          <span>5 NTU (WHO Limit)</span>
+          <span>50+ NTU (Turbid)</span>
+        </div>
+        <div class="w-full h-3 bg-slate-800 rounded-full overflow-hidden">
+          <div id="ntuBar" class="h-full bg-emerald-400 transition-all duration-500" style="width: 5%;"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Sensor Voltage -->
+    <div class="card p-5 flex flex-col justify-between">
+      <p class="text-xs uppercase tracking-wider text-slate-400 font-semibold">Sensor Output (GPIO 34)</p>
+      <div class="my-2">
+        <span id="voltVal" class="text-3xl font-bold text-white">2.78</span>
+        <span class="text-sm text-slate-400">V</span>
+      </div>
+      <p class="text-xs text-slate-400">Direct 3.3V ADC Scale</p>
+    </div>
+
+    <!-- Device Health -->
+    <div class="card p-5 flex flex-col justify-between">
+      <p class="text-xs uppercase tracking-wider text-slate-400 font-semibold">ESP32 Connection</p>
+      <div class="my-2 space-y-1 text-sm">
+        <div class="flex justify-between"><span class="text-slate-400">Wi-Fi Signal:</span> <span id="rssiVal" class="font-mono text-white">-- dBm</span></div>
+        <div class="flex justify-between"><span class="text-slate-400">Uptime:</span> <span id="uptimeVal" class="font-mono text-white">0s</span></div>
+        <div class="flex justify-between"><span class="text-slate-400">Broker:</span> <span class="text-emerald-400 font-medium">EMQX Cloud</span></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Live Chart -->
+  <div class="card p-5 mb-6">
+    <div class="flex justify-between items-center mb-4">
+      <h2 class="text-sm font-semibold text-slate-200">Real-Time Turbidity History (NTU)</h2>
+      <span id="lastUpdated" class="text-xs text-slate-400">Updating live...</span>
+    </div>
+    <div class="h-64">
+      <canvas id="ntuChart"></canvas>
+    </div>
+  </div>
+
+  <!-- Alert Log -->
+  <div class="card p-5">
+    <h2 class="text-sm font-semibold text-slate-200 mb-3">Water Quality Event Log</h2>
+    <div id="logList" class="space-y-2 text-xs font-mono text-slate-300 max-h-40 overflow-y-auto">
+      <div class="text-slate-400">System initialized. Listening for ESP32 cloud packets...</div>
+    </div>
+  </div>
+
+  <script>
+    const MQTT_TOPIC = 'aquasense/siddhaarth_9821/telemetry';
+    let isLiveHardware = false;
+    let lastHardwarePacket = 0;
+    let csvRows = [['Timestamp', 'NTU', 'Voltage_V', 'Status']];
+
+    // Setup Chart.js
+    const ctx = document.getElementById('ntuChart').getContext('2d');
+    const ntuChart = new Chart(ctx, {
+      type: 'line',
+      data: {
+        labels: [],
+        datasets: [{
+          label: 'Turbidity (NTU)',
+          data: [],
+          borderColor: '#22d3ee',
+          backgroundColor: 'rgba(34, 211, 238, 0.12)',
+          borderWidth: 2,
+          fill: true,
+          tension: 0.35,
+          pointRadius: 2
+        }]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        scales: {
+          x: { ticks: { color: '#64748b', maxTicksLimit: 8 }, grid: { color: '#1e293b' } },
+          y: { beginAtZero: true, ticks: { color: '#64748b' }, grid: { color: '#1e293b' } }
+        },
+        plugins: { legend: { display: false } }
+      }
+    });
+
+    function addLog(msg, isAlert = false) {
+      const logList = document.getElementById('logList');
+      const time = new Date().toLocaleTimeString();
+      const item = document.createElement('div');
+      item.className = isAlert ? 'text-rose-400 font-semibold' : 'text-slate-300';
+      item.textContent = `[${time}] ${msg}`;
+      logList.prepend(item);
+      if (logList.children.length > 25) logList.lastChild.remove();
+    }
+
+    function updateDashboardUI(data) {
+      const ntu = Number(data.ntu || 0);
+      const volt = Number(data.voltage || 0);
+      const timeLabel = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+      document.getElementById('ntuVal').textContent = ntu.toFixed(1);
+      document.getElementById('voltVal').textContent = volt.toFixed(2);
+      document.getElementById('rssiVal').textContent = (data.rssi || -58) + ' dBm';
+      document.getElementById('uptimeVal').textContent = (data.uptime_sec || 0) + 's';
+      document.getElementById('lastUpdated').textContent = 'Last packet: ' + timeLabel;
+
+      // Status Badge & Bar
+      const badge = document.getElementById('statusBadge');
+      const bar = document.getElementById('ntuBar');
+      const pct = Math.min(100, Math.max(3, (ntu / 60) * 100));
+      bar.style.width = pct + '%';
+
+      let statusText = 'CLEAR WATER';
+      if (ntu < 5) {
+        badge.className = 'px-3 py-1 rounded-full text-xs font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30';
+        bar.className = 'h-full bg-emerald-400 transition-all duration-500';
+      } else if (ntu <= 50) {
+        statusText = 'MODERATE';
+        badge.className = 'px-3 py-1 rounded-full text-xs font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30';
+        bar.className = 'h-full bg-amber-400 transition-all duration-500';
+      } else {
+        statusText = 'HIGH TURBIDITY';
+        badge.className = 'px-3 py-1 rounded-full text-xs font-bold bg-rose-500/20 text-rose-300 border border-rose-500/30';
+        bar.className = 'h-full bg-rose-500 transition-all duration-500';
+        addLog(`ALERT: High turbidity detected (${ntu.toFixed(1)} NTU)`, true);
+      }
+      badge.textContent = statusText;
+
+      // Update Chart
+      ntuChart.data.labels.push(timeLabel);
+      ntuChart.data.datasets[0].data.push(ntu);
+      if (ntuChart.data.labels.length > 30) {
+        ntuChart.data.labels.shift();
+        ntuChart.data.datasets[0].data.shift();
+      }
+      ntuChart.update('none');
+
+      // Save for CSV
+      csvRows.push([new Date().toISOString(), ntu.toFixed(2), volt.toFixed(3), statusText]);
+    }
+
+    // Connect to Free Public Cloud MQTT Broker (Works on Mobile Data!)
+    const client = mqtt.connect('wss://broker.emqx.io:8084/mqtt', {
+      clientId: 'PhoneDash-' + Math.random().toString(16).substring(2, 8),
+      clean: true,
+      reconnectPeriod: 3000
+    });
+
+    client.on('connect', () => {
+      addLog('Connected to EMQX Cloud Broker. Waiting for ESP32...');
+      client.subscribe(MQTT_TOPIC);
+    });
+
+    client.on('message', (topic, message) => {
+      try {
+        const data = JSON.parse(message.toString());
+        if (!isLiveHardware) {
+          isLiveHardware = true;
+          const modeBadge = document.getElementById('modeBadge');
+          modeBadge.textContent = '● LIVE ESP32 HARDWARE';
+          modeBadge.className = 'px-3 py-1.5 rounded-full text-xs font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30';
+          addLog('Live ESP32 stream connected!');
+        }
+        lastHardwarePacket = Date.now();
+        updateDashboardUI(data);
+      } catch (e) {
+        console.error(e);
+      }
+    });
+
+    // Fallback demo simulation when ESP32 is powered off
+    setInterval(() => {
+      if (Date.now() - lastHardwarePacket > 6000) {
+        if (isLiveHardware) {
+          isLiveHardware = false;
+          const modeBadge = document.getElementById('modeBadge');
+          modeBadge.textContent = 'ESP32 Offline (Simulation Mode)';
+          modeBadge.className = 'px-3 py-1.5 rounded-full text-xs font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/30';
+        }
+        const simNtu = +(1.8 + Math.random() * 1.4).toFixed(2);
+        const simVolt = +(2.76 - (simNtu * 0.005)).toFixed(3);
+        updateDashboardUI({ ntu: simNtu, voltage: simVolt, rssi: -62, uptime_sec: Math.floor(performance.now() / 1000) });
+      }
+    }, 2500);
+
+    function exportCSV() {
+      const csvContent = "data:text/csv;charset=utf-8," + csvRows.map(e => e.join(",")).join("\n");
+      const link = document.createElement("a");
+      link.setAttribute("href", encodeURI(csvContent));
+      link.setAttribute("download", "aquasense_turbidity_log.csv");
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    }
+  </script>
+</body>
+</html>
